@@ -3,6 +3,7 @@
 
 import base64
 import html
+import io
 import json
 import os
 import re
@@ -13,7 +14,9 @@ import pandas as pd
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
+import anthropic
 from anthropic import Anthropic
+from PIL import Image, ImageOps
 
 MODEL = "claude-sonnet-5-5"
 st.set_page_config(page_title="Trip Outfit Planner", page_icon="🧳", layout="centered")
@@ -36,10 +39,56 @@ def get_client():
     return Anthropic(api_key=key)
 
 
+def reply_text(resp):
+    ### The model may return thinking blocks first; keep only the text blocks ###
+    return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+
+
 def parse_json(text):
     ### Pull the first JSON block out of the model reply ###
     match = re.search(r"(\{.*\}|\[.*\])", text, re.S)
     return json.loads(match.group(1) if match else text)
+
+
+def ask_model(content, max_tokens):
+    ### One place for every AI call: friendly errors instead of a crash ###
+    client = get_client()
+    try:
+        resp = client.messages.create(model=MODEL, max_tokens=max_tokens,
+                                      messages=[{"role": "user", "content": content}])
+    except anthropic.AuthenticationError:
+        st.error("The API key was rejected. Check ANTHROPIC_API_KEY in the app's secrets.")
+        st.stop()
+    except anthropic.RateLimitError:
+        st.error("Too many requests or no credit left. Check Billing in the Anthropic console, then retry.")
+        st.stop()
+    except (anthropic.APIConnectionError, anthropic.InternalServerError):
+        st.error("The AI service is busy or unreachable. Wait a few seconds and click again.")
+        st.stop()
+    except anthropic.APIStatusError as e:
+        st.error(f"The AI request failed ({e.status_code}). Try fewer or smaller photos.")
+        st.stop()
+    if resp.stop_reason == "max_tokens":
+        st.error("The AI's answer was cut off. Try fewer photos or fewer trip days.")
+        st.stop()
+    try:
+        data = parse_json(reply_text(resp))
+    except (json.JSONDecodeError, TypeError):
+        st.error("The AI's answer wasn't in the expected format. Click the button again.")
+        st.stop()
+    if not isinstance(data, dict):
+        st.error("The AI's answer wasn't in the expected format. Click the button again.")
+        st.stop()
+    return data
+
+
+def prep_image(f):
+    ### Fix phone rotation, shrink to 1568px long edge, re-save as JPEG (stays under the 5 MB API limit, cuts cost) ###
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(f.getvalue())))
+    img.thumbnail((1568, 1568))
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode()
 
 
 WARDROBE_PROMPT = """You are looking at photos of clothes a traveller has packed for a trip.
@@ -74,25 +123,29 @@ Return ONLY JSON:
 
 
 def read_wardrobe(files):
-    client = get_client()
     content = []
     for f in files:
-        media = f.type if f.type in ("image/jpeg", "image/png", "image/webp", "image/gif") else "image/jpeg"
-        content.append({"type": "image", "source": {"type": "base64", "media_type": media,
-                        "data": base64.b64encode(f.getvalue()).decode()}})
+        try:
+            data = prep_image(f)
+        except Exception:
+            st.warning(f"Couldn't open {f.name}; skipped it.")
+            continue
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                        "data": data}})
+    if not content:
+        st.error("None of the photos could be opened. Try JPG or PNG.")
+        st.stop()
     content.append({"type": "text", "text": WARDROBE_PROMPT})
-    resp = client.messages.create(model=MODEL, max_tokens=2000,
-                                  messages=[{"role": "user", "content": content}])
-    return parse_json(resp.content[0].text)["items"]
+    items = ask_model(content, 8000).get("items") or []
+    if not items:
+        st.warning("No clothes found in the photos. Try a clearer photo, laid flat in good light.")
+    return items
 
 
 def plan_outfits(items, days, notes):
-    client = get_client()
     prompt = PLANNER_PROMPT.format(items=json.dumps(items, indent=1),
                                    days=json.dumps(days, indent=1), notes=notes or "none")
-    resp = client.messages.create(model=MODEL, max_tokens=4000,
-                                  messages=[{"role": "user", "content": prompt}])
-    return parse_json(resp.content[0].text)
+    return ask_model(prompt, 12000)
 
 ### ---------- Weather (Open-Meteo, free, no key) ---------- ###
 
@@ -109,7 +162,10 @@ def geocode(city):
 @st.cache_data(ttl=3600)
 def weather_for(city, day_str):
     ### Forecast if within 16 days; otherwise same date last year as a rough guide ###
-    loc = geocode(city)
+    try:
+        loc = geocode(city)
+    except requests.RequestException:
+        return {"summary": "unavailable"}
     if not loc:
         return {"summary": "unknown (city not found)"}
     d = date.fromisoformat(day_str)
@@ -118,11 +174,14 @@ def weather_for(city, day_str):
         url, src, q = "https://api.open-meteo.com/v1/forecast", "forecast", d
     else:
         url, src = "https://archive-api.open-meteo.com/v1/archive", "last year's actuals"
-        q = d.replace(year=d.year - 1) if d >= date.today() else d
+        q = (d - timedelta(days=365)) if d >= date.today() else d
         daily = "temperature_2m_max,temperature_2m_min,precipitation_sum"
-    r = requests.get(url, params={"latitude": loc[0], "longitude": loc[1], "daily": daily,
-                     "start_date": q.isoformat(), "end_date": q.isoformat(),
-                     "timezone": "auto"}, timeout=15).json()
+    try:
+        r = requests.get(url, params={"latitude": loc[0], "longitude": loc[1], "daily": daily,
+                         "start_date": q.isoformat(), "end_date": q.isoformat(),
+                         "timezone": "auto"}, timeout=15).json()
+    except (requests.RequestException, ValueError):
+        return {"summary": "unavailable"}
     dd = r.get("daily", {})
     try:
         tmax, tmin = dd["temperature_2m_max"][0], dd["temperature_2m_min"][0]
@@ -138,12 +197,12 @@ def weather_for(city, day_str):
 ### ---------- Outfit card (HTML) — Japanese IC-card style ---------- ###
 
 def render_card(plan, items, days, traveller):
-    by_id = {i["id"]: i for i in items}
+    by_id = {str(i.get("id")): i for i in items}
     esc = html.escape
     cards = []
     for n, d in enumerate(plan.get("days", []), start=1):
         meta = next((x for x in days if x["date"] == d.get("date")), {})
-        pieces = "".join(f"<li>{esc(by_id.get(i, {}).get('description', i))}</li>"
+        pieces = "".join(f"<li>{esc(str(by_id.get(str(i), {}).get('description', i)))}</li>"
                          for i in d.get("outfit", []))
         cards.append(f"""
         <section class="ic">
@@ -243,14 +302,26 @@ if photos:
     if st.button("Read my clothes", type="primary"):
         with st.spinner("Spotting items…"):
             st.session_state["items"] = read_wardrobe(photos[:5])
+        ### Fresh read: forget edits made to the previous table ###
+        st.session_state.pop("items_editor", None)
 
 if "items" in st.session_state:
     st.caption("Fix anything the AI got wrong — add rows for items not in the photo.")
     edited = st.data_editor(pd.DataFrame(st.session_state["items"]), num_rows="dynamic",
-                            use_container_width=True, key="items_editor")
-    st.session_state["confirmed_items"] = [
-        {k: ("" if pd.isna(v) else v) for k, v in row.items()}
-        for row in edited.to_dict("records") if isinstance(row.get("description"), str) and row["description"]]
+                            key="items_editor")
+    rows = [{k: ("" if pd.isna(v) else v) for k, v in row.items()}
+            for row in edited.to_dict("records")
+            if isinstance(row.get("description"), str) and row["description"].strip()]
+    ### Rows you add by hand have no id; number them after the AI's ones so the planner can use them ###
+    used = {str(r.get("id")) for r in rows if r.get("id")}
+    n = 1
+    for r in rows:
+        if not r.get("id"):
+            while f"T{n}" in used:
+                n += 1
+            r["id"] = f"T{n}"
+            used.add(r["id"])
+    st.session_state["confirmed_items"] = rows
 
 ### Step 2: trip days ###
 st.header("2 · Your trip")
