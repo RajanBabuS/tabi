@@ -1,0 +1,264 @@
+### Trip Outfit Planner — 1-hour prototype ###
+### Photo of your packed clothes + trip days -> day-wise outfits matched to venue and weather ###
+
+import base64
+import html
+import json
+import os
+import re
+import urllib.parse
+from datetime import date, timedelta
+
+import pandas as pd
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
+from anthropic import Anthropic
+
+MODEL = "claude-sonnet-5-5"
+st.set_page_config(page_title="Trip Outfit Planner", page_icon="🧳", layout="centered")
+
+### ---------- AI helpers ---------- ###
+
+def secret(name):
+    ### Streamlit Cloud secrets first, then environment variables ###
+    try:
+        return st.secrets.get(name) or os.environ.get(name)
+    except Exception:
+        return os.environ.get(name)
+
+
+def get_client():
+    key = secret("ANTHROPIC_API_KEY") or st.session_state.get("api_key")
+    if not key:
+        st.error("Add your Anthropic API key in the sidebar.")
+        st.stop()
+    return Anthropic(api_key=key)
+
+
+def parse_json(text):
+    ### Pull the first JSON block out of the model reply ###
+    match = re.search(r"(\{.*\}|\[.*\])", text, re.S)
+    return json.loads(match.group(1) if match else text)
+
+
+WARDROBE_PROMPT = """You are looking at photos of clothes a traveller has packed for a trip.
+List every distinct clothing item, footwear and accessory you can see.
+Return ONLY JSON in this shape:
+{"items": [{"id": "T1", "type": "top|bottom|outer layer|footwear|accessory|dress",
+ "description": "short, e.g. 'black slim track pants'", "colour": "...",
+ "warmth": "light|medium|warm", "formality": "casual|smart-casual|formal"}]}
+Use ids T1, T2... in order. Do not invent items you cannot see."""
+
+PLANNER_PROMPT = """You are a practical travel stylist. Plan one outfit per day using ONLY the
+traveller's packed items below (refer to them by id). Respect venue norms (e.g. temples:
+covered shoulders and knees, shoes that slip off easily; onsen; fine dining), the weather
+(layer for the min temp, plan for rain), and avoid repeating the same top on consecutive days.
+If something important is missing (e.g. no warm hat for 2°C), list it as a gap — never assume
+they will buy it otherwise.
+
+Packed items:
+{items}
+
+Trip days with weather:
+{days}
+
+Traveller notes: {notes}
+
+Return ONLY JSON:
+{{"days": [{{"date": "YYYY-MM-DD", "headline": "4-6 word theme",
+  "outfit": ["T3", "T7"], "layering": "one line on how to layer for the temps",
+  "venue_tip": "one line, venue-specific", "carry": "what goes in the day bag"}}],
+ "gaps": [{{"item": "e.g. beanie", "why": "one line", "search": "search phrase for a shop"}}],
+ "packing_note": "one line"}}"""
+
+
+def read_wardrobe(files):
+    client = get_client()
+    content = []
+    for f in files:
+        media = f.type if f.type in ("image/jpeg", "image/png", "image/webp", "image/gif") else "image/jpeg"
+        content.append({"type": "image", "source": {"type": "base64", "media_type": media,
+                        "data": base64.b64encode(f.getvalue()).decode()}})
+    content.append({"type": "text", "text": WARDROBE_PROMPT})
+    resp = client.messages.create(model=MODEL, max_tokens=2000,
+                                  messages=[{"role": "user", "content": content}])
+    return parse_json(resp.content[0].text)["items"]
+
+
+def plan_outfits(items, days, notes):
+    client = get_client()
+    prompt = PLANNER_PROMPT.format(items=json.dumps(items, indent=1),
+                                   days=json.dumps(days, indent=1), notes=notes or "none")
+    resp = client.messages.create(model=MODEL, max_tokens=4000,
+                                  messages=[{"role": "user", "content": prompt}])
+    return parse_json(resp.content[0].text)
+
+### ---------- Weather (Open-Meteo, free, no key) ---------- ###
+
+@st.cache_data(ttl=3600)
+def geocode(city):
+    r = requests.get("https://geocoding-api.open-meteo.com/v1/search",
+                     params={"name": city, "count": 1}, timeout=15).json()
+    if not r.get("results"):
+        return None
+    g = r["results"][0]
+    return g["latitude"], g["longitude"]
+
+
+@st.cache_data(ttl=3600)
+def weather_for(city, day_str):
+    ### Forecast if within 16 days; otherwise same date last year as a rough guide ###
+    loc = geocode(city)
+    if not loc:
+        return {"summary": "unknown (city not found)"}
+    d = date.fromisoformat(day_str)
+    daily = "temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+    if (d - date.today()).days <= 15 and d >= date.today():
+        url, src, q = "https://api.open-meteo.com/v1/forecast", "forecast", d
+    else:
+        url, src = "https://archive-api.open-meteo.com/v1/archive", "last year's actuals"
+        q = d.replace(year=d.year - 1) if d >= date.today() else d
+        daily = "temperature_2m_max,temperature_2m_min,precipitation_sum"
+    r = requests.get(url, params={"latitude": loc[0], "longitude": loc[1], "daily": daily,
+                     "start_date": q.isoformat(), "end_date": q.isoformat(),
+                     "timezone": "auto"}, timeout=15).json()
+    dd = r.get("daily", {})
+    try:
+        tmax, tmin = dd["temperature_2m_max"][0], dd["temperature_2m_min"][0]
+        if "precipitation_probability_max" in dd:
+            rain = f"{dd['precipitation_probability_max'][0]}% rain chance"
+        else:
+            rain = f"{dd['precipitation_sum'][0]} mm rain"
+        return {"min_c": tmin, "max_c": tmax, "rain": rain, "source": src,
+                "summary": f"{tmin:.0f}–{tmax:.0f}°C, {rain}"}
+    except (KeyError, IndexError, TypeError):
+        return {"summary": "unavailable"}
+
+### ---------- Outfit card (HTML) ---------- ###
+
+def render_card(plan, items, days, traveller):
+    by_id = {i["id"]: i for i in items}
+    esc = html.escape
+    rows = []
+    for d in plan.get("days", []):
+        meta = next((x for x in days if x["date"] == d.get("date")), {})
+        pieces = "".join(f"<li>{esc(by_id.get(i, {}).get('description', i))}</li>"
+                         for i in d.get("outfit", []))
+        rows.append(f"""
+        <div class="day">
+          <div class="dh"><span class="dt">{esc(d.get('date',''))}</span>
+            <span class="city">{esc(meta.get('city',''))}</span>
+            <span class="wx">{esc(meta.get('weather',{}).get('summary',''))}</span></div>
+          <div class="hl">{esc(d.get('headline',''))}</div>
+          <div class="venues">{esc(meta.get('venues',''))}</div>
+          <ul>{pieces}</ul>
+          <p><b>Layer:</b> {esc(d.get('layering',''))}</p>
+          <p><b>Venue tip:</b> {esc(d.get('venue_tip',''))}</p>
+          <p><b>Day bag:</b> {esc(d.get('carry',''))}</p>
+        </div>""")
+    gaps = ""
+    if plan.get("gaps"):
+        g_items = "".join(
+            f"<li><b>{esc(g['item'])}</b> — {esc(g.get('why',''))} "
+            f"<a href='https://www.myntra.com/{urllib.parse.quote(g.get('search', g['item']).replace(' ', '-'))}'"
+            f" target='_blank'>find it</a></li>" for g in plan["gaps"])
+        gaps = f"<div class='gaps'><h3>Missing from your bag</h3><ul>{g_items}</ul></div>"
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ body{{font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f3ee;color:#222;margin:0;padding:16px}}
+ .wrap{{max-width:560px;margin:auto}}
+ h1{{font-weight:600;letter-spacing:.5px;margin:0}} .sub{{color:#777;margin:4px 0 16px}}
+ .day{{background:#fff;border-radius:14px;padding:14px 16px;margin-bottom:12px;border-left:5px solid #b5332e}}
+ .dh{{display:flex;gap:10px;font-size:13px;color:#666;flex-wrap:wrap}} .dt{{font-weight:600;color:#222}}
+ .wx{{margin-left:auto}} .hl{{font-size:18px;font-weight:600;margin:6px 0 2px}}
+ .venues{{font-size:13px;color:#888;margin-bottom:6px}} ul{{margin:6px 0 8px 18px;padding:0}}
+ p{{margin:4px 0;font-size:14px}} .gaps{{background:#fff8e6;border-radius:14px;padding:12px 16px}}
+ .note{{font-size:13px;color:#666;margin-top:12px}} a{{color:#b5332e}}
+</style></head><body><div class="wrap">
+<h1>Your trip outfits</h1><div class="sub">{esc(traveller)} · built from what's already in your bag</div>
+{''.join(rows)}{gaps}
+<div class="note">{esc(plan.get('packing_note',''))}</div>
+</div></body></html>"""
+
+### ---------- UI ---------- ###
+
+### Passcode gate so a shared link can't burn your API credit ###
+passcode = secret("APP_PASSCODE")
+if passcode and not st.session_state.get("unlocked"):
+    st.title("🧳 Trip Outfit Planner")
+    entered = st.text_input("Access code", type="password")
+    if entered == passcode:
+        st.session_state["unlocked"] = True
+        st.rerun()
+    elif entered:
+        st.error("Wrong code.")
+    st.stop()
+
+with st.sidebar:
+    if not secret("ANTHROPIC_API_KEY"):
+        st.text_input("Anthropic API key", type="password", key="api_key",
+                      help="Or set ANTHROPIC_API_KEY in secrets.")
+    st.caption("Photos are sent to the AI model only to read the clothes; nothing is stored.")
+
+st.title("🧳 Trip Outfit Planner")
+st.write("Snap your packed clothes, add your trip days, get an outfit for every day.")
+
+### Step 1: wardrobe ###
+st.header("1 · Your packed clothes")
+photos = st.file_uploader("Photos of your laid-out clothes (1–5)", type=["jpg", "jpeg", "png", "webp"],
+                          accept_multiple_files=True)
+if photos:
+    st.image([p.getvalue() for p in photos], width=150)
+    if st.button("Read my clothes", type="primary"):
+        with st.spinner("Spotting items…"):
+            st.session_state["items"] = read_wardrobe(photos[:5])
+
+if "items" in st.session_state:
+    st.caption("Fix anything the AI got wrong — add rows for items not in the photo.")
+    edited = st.data_editor(pd.DataFrame(st.session_state["items"]), num_rows="dynamic",
+                            use_container_width=True, key="items_editor")
+    st.session_state["confirmed_items"] = [
+        {k: ("" if pd.isna(v) else v) for k, v in row.items()}
+        for row in edited.to_dict("records") if isinstance(row.get("description"), str) and row["description"]]
+
+### Step 2: trip days ###
+st.header("2 · Your trip")
+traveller = st.text_input("Traveller name", "Mithun")
+sample = "\n".join([
+    f"{(date.today() + timedelta(days=3)).isoformat()} | Tokyo | Senso-ji temple morning, Shibuya evening",
+    f"{(date.today() + timedelta(days=4)).isoformat()} | Fujikawaguchiko | Lake Kawaguchi, Chureito Pagoda hike",
+    f"{(date.today() + timedelta(days=5)).isoformat()} | Kyoto | Fushimi Inari, kimono rental, Gion dinner",
+])
+days_text = st.text_area("One day per line:  date | city | venues/activities", sample, height=130)
+notes = st.text_input("Anything else? (style, no jeans, kids, etc.)", "")
+
+### Step 3: plan ###
+st.header("3 · Outfit card")
+if st.button("Plan my outfits", type="primary",
+             disabled="confirmed_items" not in st.session_state):
+    days = []
+    for line in days_text.strip().splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 2:
+            continue
+        try:
+            date.fromisoformat(parts[0])
+        except ValueError:
+            st.warning(f"Skipped line (date must be YYYY-MM-DD): {line}")
+            continue
+        days.append({"date": parts[0], "city": parts[1],
+                     "venues": parts[2] if len(parts) > 2 else "",
+                     "weather": weather_for(parts[1], parts[0])})
+    if not days:
+        st.error("Add at least one valid day.")
+        st.stop()
+    with st.spinner("Matching outfits to venues and weather…"):
+        plan = plan_outfits(st.session_state["confirmed_items"], days, notes)
+    st.session_state["card"] = render_card(plan, st.session_state["confirmed_items"], days, traveller)
+
+if "card" in st.session_state:
+    components.html(st.session_state["card"], height=900, scrolling=True)
+    st.download_button("Download card (HTML)", st.session_state["card"],
+                       file_name="trip_outfits.html", mime="text/html")
