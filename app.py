@@ -135,50 +135,79 @@ def weather_for(city, day_str):
     except (KeyError, IndexError, TypeError):
         return {"summary": "unavailable"}
 
-### ---------- Outfit card (HTML) ---------- ###
+### ---------- Outfit card (HTML) — Japanese IC-card style ---------- ###
 
 def render_card(plan, items, days, traveller):
     by_id = {i["id"]: i for i in items}
     esc = html.escape
-    rows = []
-    for d in plan.get("days", []):
+    cards = []
+    for n, d in enumerate(plan.get("days", []), start=1):
         meta = next((x for x in days if x["date"] == d.get("date")), {})
         pieces = "".join(f"<li>{esc(by_id.get(i, {}).get('description', i))}</li>"
                          for i in d.get("outfit", []))
-        rows.append(f"""
-        <div class="day">
-          <div class="dh"><span class="dt">{esc(d.get('date',''))}</span>
-            <span class="city">{esc(meta.get('city',''))}</span>
-            <span class="wx">{esc(meta.get('weather',{}).get('summary',''))}</span></div>
+        cards.append(f"""
+        <section class="ic">
+          <div class="band"></div>
+          <div class="top">
+            <span class="brand">旅 TABI</span>
+            <span class="no">DAY {n:02d}</span>
+          </div>
+          <div class="chip"></div>
           <div class="hl">{esc(d.get('headline',''))}</div>
+          <div class="meta">
+            <span><i>日付</i>{esc(d.get('date',''))}</span>
+            <span><i>場所</i>{esc(meta.get('city',''))}</span>
+            <span><i>天気</i>{esc(meta.get('weather',{}).get('summary',''))}</span>
+          </div>
           <div class="venues">{esc(meta.get('venues',''))}</div>
+          <div class="lbl">服装 · OUTFIT</div>
           <ul>{pieces}</ul>
-          <p><b>Layer:</b> {esc(d.get('layering',''))}</p>
-          <p><b>Venue tip:</b> {esc(d.get('venue_tip',''))}</p>
-          <p><b>Day bag:</b> {esc(d.get('carry',''))}</p>
-        </div>""")
+          <p><i>重ね着</i>{esc(d.get('layering',''))}</p>
+          <p><i>ヒント</i>{esc(d.get('venue_tip',''))}</p>
+          <p><i>持ち物</i>{esc(d.get('carry',''))}</p>
+          <div class="foot">{esc(traveller)} 様</div>
+        </section>""")
     gaps = ""
     if plan.get("gaps"):
         g_items = "".join(
             f"<li><b>{esc(g['item'])}</b> — {esc(g.get('why',''))} "
             f"<a href='https://www.myntra.com/{urllib.parse.quote(g.get('search', g['item']).replace(' ', '-'))}'"
-            f" target='_blank'>find it</a></li>" for g in plan["gaps"])
-        gaps = f"<div class='gaps'><h3>Missing from your bag</h3><ul>{g_items}</ul></div>"
+            f" target='_blank'>find →</a></li>" for g in plan["gaps"])
+        gaps = f"""<section class="ic charge"><div class="band"></div>
+          <div class="top"><span class="brand">チャージ</span><span class="no">TOP UP</span></div>
+          <div class="lbl">Missing from your bag</div><ul>{g_items}</ul></section>"""
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
- body{{font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f3ee;color:#222;margin:0;padding:16px}}
- .wrap{{max-width:560px;margin:auto}}
- h1{{font-weight:600;letter-spacing:.5px;margin:0}} .sub{{color:#777;margin:4px 0 16px}}
- .day{{background:#fff;border-radius:14px;padding:14px 16px;margin-bottom:12px;border-left:5px solid #b5332e}}
- .dh{{display:flex;gap:10px;font-size:13px;color:#666;flex-wrap:wrap}} .dt{{font-weight:600;color:#222}}
- .wx{{margin-left:auto}} .hl{{font-size:18px;font-weight:600;margin:6px 0 2px}}
- .venues{{font-size:13px;color:#888;margin-bottom:6px}} ul{{margin:6px 0 8px 18px;padding:0}}
- p{{margin:4px 0;font-size:14px}} .gaps{{background:#fff8e6;border-radius:14px;padding:12px 16px}}
- .note{{font-size:13px;color:#666;margin-top:12px}} a{{color:#b5332e}}
+ /* ### Minimal palette: washi paper, sumi ink, IC-card green ### */
+ :root{{--paper:#f4f1ea;--ink:#1d1d1b;--mute:#8a877f;--g1:#1f9d55;--g2:#a6d34b;--red:#c0392b}}
+ body{{margin:0;padding:20px 14px;background:var(--paper);color:var(--ink);
+   font-family:"Hiragino Sans","Noto Sans JP",-apple-system,Segoe UI,sans-serif}}
+ .wrap{{max-width:420px;margin:auto}}
+ header{{display:flex;align-items:baseline;gap:10px;margin-bottom:16px}}
+ header h1{{font-size:22px;font-weight:600;margin:0;letter-spacing:2px}}
+ header .seal{{width:10px;height:10px;border-radius:50%;background:var(--red)}}
+ header span{{color:var(--mute);font-size:12px;margin-left:auto}}
+ .ic{{position:relative;overflow:hidden;background:#fff;border-radius:16px;padding:18px 20px 14px 26px;
+   margin-bottom:16px;box-shadow:0 1px 0 #e3dfd5,0 8px 20px rgba(0,0,0,.06)}}
+ .band{{position:absolute;left:0;top:0;bottom:0;width:8px;background:linear-gradient(var(--g1),var(--g2))}}
+ .top{{display:flex;justify-content:space-between;font-size:12px;letter-spacing:2px}}
+ .brand{{font-weight:700}} .no{{color:var(--g1);font-weight:600}}
+ .chip{{width:34px;height:26px;border-radius:5px;margin:14px 0 10px;
+   background:linear-gradient(135deg,#e9d9a6,#c9b277);opacity:.85}}
+ .hl{{font-size:19px;font-weight:600;margin-bottom:8px}}
+ .meta{{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px}}
+ i{{font-style:normal;color:var(--mute);font-size:11px;margin-right:6px}}
+ .venues{{font-size:12px;color:var(--mute);margin:6px 0 10px}}
+ .lbl{{font-size:11px;letter-spacing:2px;color:var(--g1);margin:8px 0 4px}}
+ ul{{margin:0 0 8px 16px;padding:0;font-size:14px;line-height:1.5}}
+ p{{margin:3px 0;font-size:13px;line-height:1.45}}
+ .foot{{text-align:right;font-size:11px;color:var(--mute);margin-top:10px;border-top:1px dashed #e3dfd5;padding-top:8px}}
+ .charge .band{{background:var(--red)}} .charge .no{{color:var(--red)}} a{{color:var(--red);text-decoration:none}}
+ .note{{font-size:12px;color:var(--mute);text-align:center;margin-top:6px}}
 </style></head><body><div class="wrap">
-<h1>Your trip outfits</h1><div class="sub">{esc(traveller)} · built from what's already in your bag</div>
-{''.join(rows)}{gaps}
+<header><div class="seal"></div><h1>旅 TABI</h1><span>from what's in your bag</span></header>
+{''.join(cards)}{gaps}
 <div class="note">{esc(plan.get('packing_note',''))}</div>
 </div></body></html>"""
 
