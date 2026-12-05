@@ -95,7 +95,8 @@ WARDROBE_PROMPT = """You are looking at photos of clothes a traveller has packed
 List every distinct clothing item, footwear and accessory you can see.
 Return ONLY JSON in this shape:
 {"items": [{"id": "T1", "type": "top|bottom|outer layer|footwear|accessory|dress",
- "description": "short, e.g. 'black slim track pants'", "colour": "...",
+ "description": "2-4 words, e.g. 'black track pants'", "colour": "plain colour name",
+ "hex": "#rrggbb closest to the item's main colour",
  "warmth": "light|medium|warm", "formality": "casual|smart-casual|formal"}]}
 Use ids T1, T2... in order. Do not invent items you cannot see."""
 
@@ -114,10 +115,13 @@ Trip days with weather:
 
 Traveller notes: {notes}
 
+In every text field, call items by their plain name (e.g. "grey jacket"), never by id.
+
 Return ONLY JSON:
 {{"days": [{{"date": "YYYY-MM-DD", "headline": "4-6 word theme",
   "outfit": ["T3", "T7"], "layering": "one line on how to layer for the temps",
-  "venue_tip": "one line, venue-specific", "carry": "what goes in the day bag"}}],
+  "venue_tip": "one line, venue-specific", "carry": "what goes in the day bag",
+  "weather_note": "max 15 words: what the weather means for the day"}}],
  "gaps": [{{"item": "e.g. beanie", "why": "one line", "search": "search phrase for a shop"}}],
  "packing_note": "one line"}}"""
 
@@ -194,7 +198,47 @@ def weather_for(city, day_str):
     except (KeyError, IndexError, TypeError):
         return {"summary": "unavailable"}
 
-### ---------- Outfit card (HTML) — Japanese IC-card style ---------- ###
+### ---------- Outfit card (HTML) — minimal Japanese style: white, ink, red ---------- ###
+
+NAMED_COLOURS = {
+    "black": "#1d1d1b", "white": "#ffffff", "grey": "#8e8e8e", "gray": "#8e8e8e",
+    "navy": "#1f2a44", "blue": "#2f5d9e", "light blue": "#9cc3e6", "red": "#c0392b",
+    "maroon": "#6d1f2a", "green": "#2e7d4f", "olive": "#6b6b3a", "beige": "#d9c7a7",
+    "cream": "#f2ead8", "brown": "#7a5236", "khaki": "#b8a77a", "yellow": "#e3b505",
+    "orange": "#e07b39", "pink": "#e8a0b4", "purple": "#6a4c93",
+}
+
+
+def item_hex(item):
+    ### Use the AI's hex if valid; otherwise map the colour name; otherwise neutral grey ###
+    h = str(item.get("hex", "")).strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", h):
+        return h
+    name = str(item.get("colour", "")).lower()
+    for key, val in sorted(NAMED_COLOURS.items(), key=lambda kv: -len(kv[0])):
+        if key in name:
+            return val
+    return "#8e8e8e"
+
+
+def tee_icon(hex_colour):
+    ### Small T-shirt icon filled with the day's top colour; white outline keeps it visible on red ###
+    return (f'<svg class="tee" viewBox="0 0 40 36" aria-hidden="true"><path d="M13 2 L4 7 L1 16 L8 18 '
+            f'L8 34 L32 34 L32 18 L39 16 L36 7 L27 2 Q20 8 13 2 Z" fill="{hex_colour}" '
+            f'stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/></svg>')
+
+
+def no_ids(text, by_id):
+    ### Safety net: swap any stray "T7" in the AI's text for the item's name ###
+    return re.sub(r"\bT\d+\b", lambda m: by_id.get(m.group(0), {}).get("description", m.group(0)),
+                  str(text or ""))
+
+
+WAVES = ("url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E"
+         "%3Cg fill='none' stroke='%23ffffff' stroke-opacity='.10' stroke-width='1'%3E"
+         "%3Ccircle cx='20' cy='20' r='18'/%3E%3Ccircle cx='20' cy='20' r='12'/%3E%3Ccircle cx='20' cy='20' r='6'/%3E"
+         "%3Ccircle cx='0' cy='10' r='18'/%3E%3Ccircle cx='40' cy='10' r='18'/%3E%3C/g%3E%3C/svg%3E\")")
+
 
 def render_card(plan, items, days, traveller):
     by_id = {str(i.get("id")): i for i in items}
@@ -202,72 +246,88 @@ def render_card(plan, items, days, traveller):
     cards = []
     for n, d in enumerate(plan.get("days", []), start=1):
         meta = next((x for x in days if x["date"] == d.get("date")), {})
-        pieces = "".join(f"<li>{esc(str(by_id.get(str(i), {}).get('description', i)))}</li>"
-                         for i in d.get("outfit", []))
+        outfit = [by_id[str(i)] for i in d.get("outfit", []) if str(i) in by_id]
+        top = next((i for i in outfit if any(k in str(i.get("type", "")).lower() for k in ("top", "dress"))),
+                   outfit[0] if outfit else {})
+        pieces = "".join(f"<li>{esc(str(i.get('description', '')))}</li>" for i in outfit)
+        wx = meta.get("weather", {}).get("summary", "")
         cards.append(f"""
         <section class="ic">
-          <div class="band"></div>
+         <div class="face">
           <div class="top">
-            <span class="brand">旅 TABI</span>
+            <span class="brand">TABI</span>
             <span class="no">DAY {n:02d}</span>
           </div>
-          <div class="chip"></div>
-          <div class="hl">{esc(d.get('headline',''))}</div>
+          {tee_icon(item_hex(top))}
+          <div class="hl">{esc(no_ids(d.get('headline'), by_id))}</div>
           <div class="meta">
-            <span><i>日付</i>{esc(d.get('date',''))}</span>
-            <span><i>場所</i>{esc(meta.get('city',''))}</span>
-            <span><i>天気</i>{esc(meta.get('weather',{}).get('summary',''))}</span>
+            <span><i>Date</i>{esc(d.get('date',''))}</span>
+            <span><i>Place</i>{esc(meta.get('city',''))}</span>
           </div>
           <div class="venues">{esc(meta.get('venues',''))}</div>
-          <div class="lbl">服装 · OUTFIT</div>
+         </div>
+         <div class="body">
+          <div class="lbl">OUTFIT</div>
           <ul>{pieces}</ul>
-          <p><i>重ね着</i>{esc(d.get('layering',''))}</p>
-          <p><i>ヒント</i>{esc(d.get('venue_tip',''))}</p>
-          <p><i>持ち物</i>{esc(d.get('carry',''))}</p>
-          <div class="foot">{esc(traveller)} 様</div>
+          <p><i>Layer</i>{esc(no_ids(d.get('layering'), by_id))}</p>
+          <p><i>Tip</i>{esc(no_ids(d.get('venue_tip'), by_id))}</p>
+          <p><i>Carry</i>{esc(no_ids(d.get('carry'), by_id))}</p>
+          <div class="wx"><b>Weather</b> {esc(wx)}<br>{esc(no_ids(d.get('weather_note'), by_id))}</div>
+          <div class="foot">{esc(traveller)}</div>
+         </div>
         </section>""")
     gaps = ""
     if plan.get("gaps"):
         g_items = "".join(
-            f"<li><b>{esc(g['item'])}</b> — {esc(g.get('why',''))} "
-            f"<a href='https://www.myntra.com/{urllib.parse.quote(g.get('search', g['item']).replace(' ', '-'))}'"
+            f"<li><b>{esc(str(g.get('item','')))}</b> — {esc(no_ids(g.get('why'), by_id))} "
+            f"<a href='https://www.myntra.com/{urllib.parse.quote(str(g.get('search') or g.get('item','')).replace(' ', '-'))}'"
             f" target='_blank'>find →</a></li>" for g in plan["gaps"])
-        gaps = f"""<section class="ic charge"><div class="band"></div>
-          <div class="top"><span class="brand">チャージ</span><span class="no">TOP UP</span></div>
-          <div class="lbl">Missing from your bag</div><ul>{g_items}</ul></section>"""
+        gaps = f"""<section class="ic charge"><div class="face">
+          <div class="top"><span class="brand">TOP UP</span><span class="no">MISSING</span></div></div>
+          <div class="body"><div class="lbl">Not in your bag</div><ul>{g_items}</ul></div></section>"""
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
- /* ### Minimal palette: washi paper, sumi ink, IC-card green ### */
- :root{{--paper:#f4f1ea;--ink:#1d1d1b;--mute:#8a877f;--g1:#1f9d55;--g2:#a6d34b;--red:#c0392b}}
+ /* ### Palette: red card face on top, white body below, sumi ink for weather ### */
+ :root{{--paper:#f5f3ef;--ink:#1d1d1b;--mute:#8a877f;--red:#b8322a;--red2:#8e1f19;--line:#e6e2da}}
  body{{margin:0;padding:20px 14px;background:var(--paper);color:var(--ink);
-   font-family:"Hiragino Sans","Noto Sans JP",-apple-system,Segoe UI,sans-serif}}
+   font-family:-apple-system,Segoe UI,Roboto,Helvetica,sans-serif}}
  .wrap{{max-width:420px;margin:auto}}
- header{{display:flex;align-items:baseline;gap:10px;margin-bottom:16px}}
- header h1{{font-size:22px;font-weight:600;margin:0;letter-spacing:2px}}
- header .seal{{width:10px;height:10px;border-radius:50%;background:var(--red)}}
+ header{{display:flex;align-items:center;gap:10px;margin-bottom:16px}}
+ header h1{{font-size:20px;font-weight:700;margin:0;letter-spacing:4px}}
+ header .seal{{width:12px;height:12px;border-radius:50%;background:var(--red)}}
  header span{{color:var(--mute);font-size:12px;margin-left:auto}}
- .ic{{position:relative;overflow:hidden;background:#fff;border-radius:16px;padding:18px 20px 14px 26px;
-   margin-bottom:16px;box-shadow:0 1px 0 #e3dfd5,0 8px 20px rgba(0,0,0,.06)}}
- .band{{position:absolute;left:0;top:0;bottom:0;width:8px;background:linear-gradient(var(--g1),var(--g2))}}
- .top{{display:flex;justify-content:space-between;font-size:12px;letter-spacing:2px}}
- .brand{{font-weight:700}} .no{{color:var(--g1);font-weight:600}}
- .chip{{width:34px;height:26px;border-radius:5px;margin:14px 0 10px;
-   background:linear-gradient(135deg,#e9d9a6,#c9b277);opacity:.85}}
- .hl{{font-size:19px;font-weight:600;margin-bottom:8px}}
- .meta{{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px}}
- i{{font-style:normal;color:var(--mute);font-size:11px;margin-right:6px}}
- .venues{{font-size:12px;color:var(--mute);margin:6px 0 10px}}
- .lbl{{font-size:11px;letter-spacing:2px;color:var(--g1);margin:8px 0 4px}}
+ .ic{{overflow:hidden;border-radius:18px;margin-bottom:16px;background:#fff;
+   box-shadow:0 1px 0 var(--line),0 10px 24px rgba(0,0,0,.08)}}
+ /* ### Red face: wave pattern, soft corner disc, white type ### */
+ .face{{position:relative;overflow:hidden;padding:18px 20px 14px;color:#fff;
+   background:{WAVES},linear-gradient(135deg,var(--red) 0%,var(--red2) 100%)}}
+ .face::before{{content:"";position:absolute;right:-60px;top:-60px;width:170px;height:170px;border-radius:50%;
+   background:rgba(255,255,255,.09)}}
+ .face i{{color:rgba(255,255,255,.65)}}
+ .top{{display:flex;justify-content:space-between;align-items:center;font-size:12px;letter-spacing:3px;position:relative}}
+ .brand{{font-weight:700}} .no{{font-weight:700;background:#fff;color:var(--red2);padding:2px 8px;border-radius:10px}}
+ .tee{{width:36px;height:32px;margin:12px 0 8px;display:block;position:relative}}
+ .hl{{font-size:19px;font-weight:600;margin-bottom:6px}}
+ .meta{{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px}}
+ .venues{{font-size:12px;color:rgba(255,255,255,.78);margin-top:6px}}
+ /* ### White body ### */
+ .body{{padding:12px 20px 12px}}
+ i{{font-style:normal;color:var(--mute);font-size:10px;letter-spacing:1px;text-transform:uppercase;margin-right:6px}}
+ .lbl{{font-size:10px;letter-spacing:3px;color:var(--red);font-weight:700;margin:4px 0 4px}}
  ul{{margin:0 0 8px 16px;padding:0;font-size:14px;line-height:1.5}}
  p{{margin:3px 0;font-size:13px;line-height:1.45}}
- .foot{{text-align:right;font-size:11px;color:var(--mute);margin-top:10px;border-top:1px dashed #e3dfd5;padding-top:8px}}
- .charge .band{{background:var(--red)}} .charge .no{{color:var(--red)}} a{{color:var(--red);text-decoration:none}}
+ .wx{{margin-top:10px;padding:8px 10px;border-radius:8px;background:var(--ink);color:#fff;font-size:12px;
+   line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}}
+ .wx b{{color:#ff8a7a;font-weight:700;letter-spacing:1px;text-transform:uppercase;font-size:10px;margin-right:4px}}
+ .foot{{text-align:right;font-size:11px;color:var(--mute);margin-top:10px;border-top:1px dashed var(--line);padding-top:8px}}
+ .charge .face{{background:var(--ink)}} .charge .no{{color:var(--ink)}}
+ a{{color:var(--red);text-decoration:none;font-weight:600}}
  .note{{font-size:12px;color:var(--mute);text-align:center;margin-top:6px}}
 </style></head><body><div class="wrap">
-<header><div class="seal"></div><h1>旅 TABI</h1><span>from what's in your bag</span></header>
+<header><div class="seal"></div><h1>TABI</h1><span>from what's in your bag</span></header>
 {''.join(cards)}{gaps}
-<div class="note">{esc(plan.get('packing_note',''))}</div>
+<div class="note">{esc(no_ids(plan.get('packing_note'), by_id))}</div>
 </div></body></html>"""
 
 ### ---------- UI ---------- ###
